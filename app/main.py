@@ -5,7 +5,9 @@ from typing import Literal
 from pydantic import BaseModel, Field
 from app.securite import verifier_token, verifier_admin
 from app.netbox_client import creer_vm, modifier_statut_vm, supprimer_vm
+from app.metriques import CONTENEURS, REMEDIATIONS, REGISTRE
 import secrets
+from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
 
 app = FastAPI(title="API d'administration de conteneurs")
 
@@ -427,6 +429,10 @@ def recevoir_alerte(donnees: Alerte):
             detail="Impossible de redémarrer le conteneur"
         )
 
+    # Incrémenter uniquement si Docker a effectué le démarrage
+    if reponse.status_code == 204:
+        REMEDIATIONS.inc()
+
     # Synchroniser NetBox après le redémarrage
     try:
         creer_vm(donnees.container)
@@ -442,3 +448,42 @@ def recevoir_alerte(donnees: Alerte):
         "container": donnees.container
     }
 
+
+@app.get(
+    "/metrics",
+    summary="Consulter les métriques Prometheus",
+    response_class=Response,
+    responses={
+        200: {
+            "description": "Métriques au format Prometheus",
+            "content": {
+                "text/plain": {
+                    "schema": {"type": "string"}
+                }
+            }
+        },
+        502: {
+            "description": "API Docker inaccessible"
+        }
+    }
+)
+def metrics():
+    containers = lister_containers()
+
+    etats = {"running": 0, "exited": 0}
+
+    # Compter les conteneurs par état
+    for conteneur in containers:
+        etat = conteneur["state"]
+        etats[etat] = etats.get(etat, 0) + 1
+
+    CONTENEURS.clear()
+
+    # Actualiser la gauge Prometheus
+    for etat, nombre in etats.items():
+        CONTENEURS.labels(state=etat).set(nombre)
+
+    return Response(
+        content=generate_latest(REGISTRE),
+        media_type=CONTENT_TYPE_LATEST
+    )
